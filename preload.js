@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('api', {
 
   start: (opts) => ipcRenderer.invoke('chat:start', opts),
   send: (payload) => ipcRenderer.invoke('chat:send', payload),
+  snapshot: () => ipcRenderer.invoke('chat:snapshot'),
+  undoTurn: (id) => ipcRenderer.invoke('chat:undoTurn', id),
   permission: (payload) => ipcRenderer.send('chat:permission', payload),
   answerQuestion: (payload) => ipcRenderer.send('chat:answerQuestion', payload),
   stop: () => ipcRenderer.send('chat:stop'),

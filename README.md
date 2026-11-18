@@ -43,14 +43,19 @@ npm install
 npm start
 ```
 
-也可以直接下载 [Release v0.4.7](https://github.com/wanwulizhi/claude-desktop-lite/releases/latest)
-中的 `Claude.Desktop.Lite.Setup.0.4.7.exe`（未签名，SmartScreen 提示时选择「更多信息 → 仍要运行」）。
+也可以直接下载 [Release v0.5.0](https://github.com/wanwulizhi/claude-desktop-lite/releases/latest)
+中的 `Claude.Desktop.Lite.Setup.0.5.0.exe`（未签名，SmartScreen 提示时选择「更多信息 → 仍要运行」）。
 
 ## 已实现
 
 - 聊天界面（**逐字流式输出**，Markdown 代码块，按消息 id 去重避免重复）
-- **图形化权限审批**：`can_use_tool` 请求变成卡片，可选 允许 / 拒绝 / 始终允许
+- **图形化权限审批**：`can_use_tool` 请求变成卡片，可选 允许 / 拒绝 / 始终允许；拒绝时可填写原因，随 `control_response` 回传给 Claude
 - **用户选择弹窗（AskUserQuestion）**：模型提问时显示选项卡片，支持单选、多选、自由输入；答案通过 `updatedInput.answers` 回写，YOLO 模式下同样有效
+- **发送队列**：回复进行中继续输入并按 Enter，消息进入队列，回合结束后自动发出；队列可逐条移除或手动继续
+- **刷新恢复**：渲染进程刷新后会从主进程快照恢复当前会话和进行中的回合，包括流式文本与待处理的权限卡片
+- **本轮改动**：每轮结束显示本轮修改的文件和 diff，可一键撤销文件改动（只回滚文件，不回退对话；仅 Git 仓库、仅最近一轮）
+- **系统通知**：窗口不在前台时，等待授权、模型提问或回合完成会发系统通知并闪烁任务栏；窗口标题带 ● / ! 状态
+- **项目默认值**：每个项目记住最近使用的模型和权限模式，新会话自动沿用
 - 项目 + 会话侧栏：直接读 `~/.claude/projects/**/*.jsonl`，支持浏览、`--resume` 与右键删除（含确认，默认移入回收站）
 - **附件**：📎 选择、拖拽、剪贴板粘贴图片；非图片文件拖入会转成 `@路径` 引用
 - **斜杠命令补全**：扫描 `~/.claude/commands` 与 `<项目>/.claude/commands`；另带 4 个内置提示模板
@@ -144,7 +149,7 @@ claude --resume <session-id>
 
 ```bash
 npm run pack   # 解包版：dist/win-unpacked/Claude Desktop Lite.exe
-npm run dist   # NSIS 安装包：dist/Claude.Desktop.Lite.Setup.0.4.7.exe
+npm run dist   # NSIS 安装包：dist/Claude.Desktop.Lite.Setup.0.5.0.exe
 ```
 
 国内网络需要镜像：
@@ -231,6 +236,8 @@ Claude Code 的 `/model`、`/clear`、`/help`、`/compact` 等内建命令由**�
 3. **数学公式**：暂未接入 KaTeX。
 4. **安全**：本应用不做任何自动放行；「始终允许」只回传 CLI 自己给出的
    `permission_suggestions`，由 CLI 持久化。
+5. **本轮撤销**：只保留最近一轮的 Git 快照；撤销只恢复文件、不回退对话，
+   并会覆盖你之后对这些文件的修改。非 Git 目录不显示本轮改动。
 
 ## 许可证
 

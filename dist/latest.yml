@@ -1,0 +1,8 @@
+version: 0.5.0
+files:
+  - url: Claude.Desktop.Lite.Setup.0.5.0.exe
+    sha512: HJNBa4j67pKpIvb9zXsATZtfOsknsqIHMQTB3ykClsHrA7dW+3veZ68kK8yPXla2GPxLeBZL6VREXJKTax8MCg==
+    size: 80093617
+path: Claude.Desktop.Lite.Setup.0.5.0.exe
+sha512: HJNBa4j67pKpIvb9zXsATZtfOsknsqIHMQTB3ykClsHrA7dW+3veZ68kK8yPXla2GPxLeBZL6VREXJKTax8MCg==
+releaseDate: '2026-11-18T03:15:40.740Z'

@@ -7,8 +7,9 @@ const messagesEl = $('messages');
 const inputEl = $('input');
 const overlay = $('perm-overlay');
 
-const E2E = new URLSearchParams(location.search).get('e2e') === '1';
-const PERF = new URLSearchParams(location.search).get('perf') === '1';
+const QUERY = new URLSearchParams(location.search);
+const E2E = QUERY.get('e2e') === '1';
+const PERF = QUERY.get('perf') === '1';
 let e2eDeltaCount = 0;
 let perfSendAt = 0;
 let perfFirstDeltaLogged = false;
@@ -23,6 +24,8 @@ let state = {
   cwd: null,
   resumeId: null,
   running: false,
+  status: 'idle',
+  sessionTitle: '新会话',
   model: null,
   pendingModel: null,
   models: [],
@@ -46,6 +49,12 @@ let permQueue = [];
 let currentPerm = null;
 let questionQueue = [];
 let currentQuestion = null;
+// 运行中继续发送的消息先排队，等 result 后自动发出
+let sendQueue = [];
+// 刷新恢复：快照回放完成前先缓存实时事件，避免顺序错乱
+let liveEventQueue = [];
+let liveEventsReady = false;
+let lastEventSeq = 0;
 const toolCards = new Map();
 const orphanToolResults = new Map();
 let readGroup = null;
@@ -1559,6 +1568,13 @@ function handleStream(ev) {
 
   if (ev.phase === 'delta') {
     hideWorking();
+    // 测试钩子：在流式过程中刷新，验证主进程快照恢复
+    if (E2E && QUERY.get('reload') === '1' && !sessionStorage.getItem('cds.e2e.reloaded')) {
+      sessionStorage.setItem('cds.e2e.reloaded', '1');
+      console.log('[e2e] reloading mid-turn');
+      setTimeout(() => location.reload(), 50);
+      return;
+    }
     if (PERF && !perfFirstDeltaLogged) {
       perfFirstDeltaLogged = true;
       perfLog('ui-first-delta');
@@ -1943,6 +1959,7 @@ async function selectModel(id) {
   closeModelMenu();
   const res = await window.api.setModel(id);
   state.model = id;
+  saveProjectDefaults({ model: id });
   updateModelLabel();
   if (!res || !res.ok) {
     state.pendingModel = id;
@@ -2006,6 +2023,7 @@ async function selectPermissionMode(mode) {
 
   state.permissionMode = mode;
   localStorage.setItem('cds.permissionMode', mode);
+  saveProjectDefaults({ permissionMode: mode });
   updateModeLabel();
 
   if (mode === 'bypassPermissions') {
@@ -2089,6 +2107,8 @@ function clearConversation() {
   hidePermission();
   questionQueue = [];
   hideQuestion();
+  sendQueue = [];
+  renderQueue();
   setRunning(false);
   resetStream();
   clearMessages();
@@ -2100,7 +2120,7 @@ function clearConversation() {
   clearAttachmentCache();
   renderAttachments();
   setActive(null);
-  $('title').textContent = '新会话';
+  setSessionTitle('新会话');
   hideWorking();
   addSystem('已开始新对话（项目保持不变）。');
   prewarm();
@@ -2145,16 +2165,156 @@ function hideWorking() {
   if (el) el.hidden = true;
 }
 
+function setSessionTitle(text) {
+  state.sessionTitle = text || '新会话';
+  const el = $('title');
+  if (el) el.textContent = state.sessionTitle;
+  updateWindowTitle();
+}
+
+function updateWindowTitle() {
+  let prefix = '';
+  if (state.status === 'waiting-permission') prefix = '! ';
+  else if (state.running) prefix = '● ';
+  document.title = `${prefix}${state.sessionTitle || 'Claude Desktop Lite'} - Claude Desktop Lite`;
+}
+
 function setStatus(s) {
+  state.status = s;
   const el = $('status');
   el.textContent = STATUS_TEXT[s] || s;
   el.className = `status ${s === 'running' || s === 'starting' ? 'working' : 'idle'}`;
+  updateWindowTitle();
 }
 
 function setRunning(running) {
   state.running = running;
-  $('send').disabled = running;
+  // 运行中不禁用发送：新消息进入队列，result 后自动发出
+  $('send').disabled = false;
+  $('send').title = running ? '加入发送队列' : '发送';
+  $('send').setAttribute('aria-label', running ? '加入发送队列' : '发送');
   $('stop').hidden = !running;
+  updateWindowTitle();
+}
+
+// ---------------------------------------------------------------- 项目默认值
+
+function projectDefaults(cwd) {
+  if (!cwd) return {};
+  try {
+    const raw = localStorage.getItem(`cds.project.${cwd}`);
+    return raw ? JSON.parse(raw) || {} : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveProjectDefaults(patch) {
+  if (!state.cwd) return;
+  try {
+    const cur = projectDefaults(state.cwd);
+    localStorage.setItem(`cds.project.${state.cwd}`, JSON.stringify({ ...cur, ...patch }));
+  } catch { /* localStorage 不可用时忽略 */ }
+}
+
+/** 新会话/打开会话时应用项目自己的模型和权限模式默认值 */
+function applyProjectDefaults(cwd, { includeModel = false } = {}) {
+  const d = projectDefaults(cwd);
+  if (PERMISSION_MODES.some((m) => m.id === d.permissionMode)) {
+    state.permissionMode = d.permissionMode;
+    updateModeLabel();
+  }
+  if (includeModel && typeof d.model === 'string' && d.model) {
+    state.model = d.model;
+    state.pendingModel = d.model;
+    updateModelLabel();
+  }
+}
+
+// ---------------------------------------------------------------- 发送队列
+
+function renderQueue() {
+  const el = $('queue');
+  if (!el) return;
+  el.innerHTML = '';
+  el.hidden = sendQueue.length === 0;
+  if (!sendQueue.length) return;
+
+  sendQueue.forEach((item, index) => {
+    const chip = document.createElement('div');
+    chip.className = 'queue-item';
+
+    const idx = document.createElement('span');
+    idx.className = 'queue-index';
+    idx.textContent = String(index + 1);
+
+    const label = document.createElement('span');
+    label.className = 'queue-text';
+    const text = (item.text || '').replace(/\s+/g, ' ').trim();
+    label.textContent = text || `（${(item.images || []).length} 张图片）`;
+    label.title = text || '图片附件';
+
+    const rm = document.createElement('button');
+    rm.className = 'queue-remove';
+    rm.type = 'button';
+    rm.title = '从队列移除';
+    rm.textContent = '×';
+    rm.addEventListener('click', () => {
+      sendQueue.splice(index, 1);
+      renderQueue();
+    });
+
+    chip.append(idx, label, rm);
+    el.appendChild(chip);
+  });
+
+  // 发送失败/手动停止后队列会暂停，给一个显式的继续入口
+  if (!state.running) {
+    const resume = document.createElement('button');
+    resume.className = 'queue-resume';
+    resume.type = 'button';
+    resume.textContent = `继续发送队列（${sendQueue.length}）`;
+    resume.addEventListener('click', drainQueue);
+    el.appendChild(resume);
+  }
+}
+
+function enqueueDraft(text, images) {
+  if (!text.trim() && !(images || []).length) return;
+  sendQueue.push({ text, images: [...(images || [])] });
+  renderQueue();
+  showToast('已加入发送队列');
+}
+
+/** result 之后自动发送下一条排队消息 */
+function drainQueue() {
+  if (state.running || !sendQueue.length) return;
+  const next = sendQueue.shift();
+  renderQueue();
+  deliver(next, { fromQueue: true }).catch((err) => {
+    console.error('[queue] send failed', err);
+    sendQueue.unshift(next);
+    renderQueue();
+    showToast('队列发送失败，已保留在队列中', true);
+  });
+}
+
+// 等主进程算完本轮 Git 快照再发下一条，避免 diff 卡片插到新回合后面
+let queueDrainTimer = null;
+function scheduleQueueDrain() {
+  if (!sendQueue.length) return;
+  if (queueDrainTimer) clearTimeout(queueDrainTimer);
+  queueDrainTimer = setTimeout(() => {
+    queueDrainTimer = null;
+    drainQueue();
+  }, 3000);
+}
+function settleQueueDrain() {
+  if (queueDrainTimer) {
+    clearTimeout(queueDrainTimer);
+    queueDrainTimer = null;
+  }
+  drainQueue();
 }
 
 function updateCwd() {
@@ -2335,6 +2495,8 @@ async function openSession(s) {
   permQueue = [];
   hideQuestion();
   questionQueue = [];
+  sendQueue = [];
+  renderQueue();
 
   state = {
     ...state,
@@ -2345,7 +2507,8 @@ async function openSession(s) {
     model: null,
     pendingModel: null,
   };
-  $('title').textContent = s.title || '会话';
+  setSessionTitle(s.title || '会话');
+  applyProjectDefaults(s.cwd, { includeModel: false });
   updateModelLabel();
   resetStream();
   clearMessages();
@@ -2467,6 +2630,8 @@ async function newChat() {
   permQueue = [];
   hideQuestion();
   questionQueue = [];
+  sendQueue = [];
+  renderQueue();
   const prevCwd = state.cwd; // 取消选择文件夹时继续沿用当前项目
   state = {
     ...state,
@@ -2477,7 +2642,7 @@ async function newChat() {
     model: null,
     pendingModel: null,
   };
-  $('title').textContent = '新会话';
+  setSessionTitle('新会话');
   updateModelLabel();
   resetStream();
   clearMessages();
@@ -2492,6 +2657,7 @@ async function newChat() {
 
   const folder = await window.api.pickFolder();
   if (folder) state.cwd = folder;
+  applyProjectDefaults(state.cwd, { includeModel: true });
   updateCwd();
   inputEl.focus();
   if (state.cwd) prewarm(); // 取消选择时沿用原项目，仍可预热
@@ -2514,6 +2680,13 @@ function showNextPermission() {
   currentPerm = req;
   $('perm-tool').textContent = req.toolName;
   $('perm-reason').textContent = req.decisionReason || '';
+  const agent = $('perm-agent');
+  if (agent) {
+    agent.hidden = !req.agentId;
+    agent.textContent = req.agentId ? `来自子代理：${req.agentId}` : '';
+  }
+  const note = $('perm-note');
+  if (note) note.value = '';
   $('perm-input').textContent = JSON.stringify(req.input, null, 2);
   $('perm-always').hidden = !(req.suggestions && req.suggestions.length);
   overlay.hidden = false;
@@ -2527,6 +2700,7 @@ function hidePermission() {
 function respondPermission(approved, always) {
   const req = currentPerm;
   if (!req) return;
+  const note = approved ? '' : ($('perm-note')?.value || '').trim();
   hidePermission();
   window.api.permission({
     requestId: req.requestId,
@@ -2535,7 +2709,9 @@ function respondPermission(approved, always) {
     toolUseId: req.toolUseId,
     suggestions: req.suggestions,
     input: req.input,
+    reason: note,
   });
+  if (note) addSystem(`已拒绝并说明：${note}`);
   showNextPermission();
 }
 
@@ -2568,7 +2744,8 @@ function hideQuestion() {
 function renderQuestion(req) {
   const body = $('q-body');
   body.innerHTML = '';
-  $('q-title').textContent = (req.input && req.input.title) || 'Claude 想问你';
+  const qbase = (req.input && req.input.title) || 'Claude 想问你';
+  $('q-title').textContent = req.agentId ? `子代理 ${req.agentId}：${qbase}` : qbase;
 
   const questions = Array.isArray(req.questions) ? req.questions : [];
   req.__fields = [];
@@ -2723,7 +2900,12 @@ function respondQuestion(skip) {
 
 // ---------------------------------------------------------------- 事件
 
-window.api.onEvent((ev) => {
+function handleEvent(ev) {
+  // 快照可能被读取两次（恢复 + 追赶），按事件序号去重
+  if (ev.seq) {
+    if (ev.seq <= lastEventSeq) return;
+    lastEventSeq = ev.seq;
+  }
   if (E2E && !(ev.type === 'stream' && ev.phase === 'delta')) {
     console.log('[e2e] event', ev.type, JSON.stringify(ev).slice(0, 300));
   }
@@ -2739,8 +2921,8 @@ window.api.onEvent((ev) => {
         window.api.setModel(state.pendingModel);
         state.pendingModel = null;
       }
-      if ($('title').textContent === '新会话') {
-        $('title').textContent = baseName(ev.cwd || state.cwd) || 'Claude 会话';
+      if (state.sessionTitle === '新会话') {
+        setSessionTitle(baseName(ev.cwd || state.cwd) || 'Claude 会话');
       }
       break;
 
@@ -2795,6 +2977,15 @@ window.api.onEvent((ev) => {
 
     case 'permission':
       enqueuePermission(ev);
+      // 测试钩子：带原因拒绝，验证 reason 回写
+      if (E2E && QUERY.get('deny') === '1') {
+        setTimeout(() => {
+          const note = $('perm-note');
+          if (note) note.value = '测试拒绝原因';
+          console.log('[e2e] deny permission', ev.toolName, 'agent=', ev.agentId || 'none');
+          respondPermission(false, false);
+        }, 400);
+      }
       break;
 
     case 'question':
@@ -2821,6 +3012,8 @@ window.api.onEvent((ev) => {
       }
       setRunning(false);
       loadSessions();
+      // 等主进程的 Git 快照结束（turn-settled）后再发下一条；超时兜底
+      scheduleQueueDrain();
       if (E2E) {
         const rendered = [...messagesEl.querySelectorAll('.msg')].map(
           (el) => `${el.className}: ${el.innerText.trim().slice(0, 60)}`
@@ -2849,14 +3042,19 @@ window.api.onEvent((ev) => {
           })();
           return;
         }
-        if (params.get('second') === '1' && !window.__secondSent) {
+        if (params.get('queue') === '1') {
+          window.__queueResults = (window.__queueResults || 0) + 1;
+          console.log('[e2e] queue result', window.__queueResults, 'pending=', sendQueue.length);
+          if (window.__queueResults >= 2) setTimeout(() => window.api.e2eDone(), 1500);
+        } else if (params.get('second') === '1' && !window.__secondSent) {
           window.__secondSent = true;
           setTimeout(async () => {
             inputEl.value = '再回复两个字：好的';
             await send();
           }, 300);
         } else {
-          window.api.e2eDone();
+          // 给主进程的 Git 快照留出时间（仅测试模式）
+          setTimeout(() => window.api.e2eDone(), 1500);
         }
       }
       break;
@@ -2870,6 +3068,11 @@ window.api.onEvent((ev) => {
       hidePermission();
       questionQueue = [];
       hideQuestion();
+      if (sendQueue.length) {
+        addSystem(`发送队列已暂停（${sendQueue.length} 条未发送）。`, true);
+        sendQueue = [];
+        renderQueue();
+      }
       break;
 
     case 'stderr':
@@ -2878,8 +3081,190 @@ window.api.onEvent((ev) => {
         addSystem(ev.text, true);
       }
       break;
+
+    // 刷新恢复时重放当前回合的用户消息
+    case 'user-local':
+      addMessage('user', ev.text || (ev.imageCount ? '（图片）' : ''));
+      break;
+
+    case 'turn-diff':
+      addTurnDiff(ev);
+      // 测试钩子：自动撤销本轮，验证 undo 链路
+      if (E2E && new URLSearchParams(location.search).get('undo') === '1') {
+        setTimeout(async () => {
+          const res = await window.api.undoTurn(ev.id);
+          console.log('[e2e] undo', JSON.stringify(res));
+        }, 300);
+      }
+      break;
+
+    case 'turn-diff-undone':
+      markTurnDiffUndone(ev.id);
+      break;
+
+    case 'turn-settled':
+      settleQueueDrain();
+      break;
   }
+}
+
+// 快照回放完成前先缓存实时事件，避免与恢复的事件重复/乱序
+window.api.onEvent((ev) => {
+  if (!liveEventsReady) {
+    liveEventQueue.push(ev);
+    return;
+  }
+  handleEvent(ev);
 });
+
+// ---------------------------------------------------------------- 本轮改动
+
+function disableTurnDiffUndo() {
+  document.querySelectorAll('.turn-diff .td-undo').forEach((btn) => {
+    if (btn.dataset.done === '1') return;
+    btn.disabled = true;
+    btn.textContent = '旧回合已过期';
+  });
+}
+
+const DIFF_STATUS = {
+  A: { label: 'A', cls: 'add', title: '新增' },
+  M: { label: 'M', cls: 'mod', title: '修改' },
+  D: { label: 'D', cls: 'del', title: '删除' },
+  R: { label: 'R', cls: 'ren', title: '重命名' },
+  C: { label: 'C', cls: 'ren', title: '复制' },
+};
+
+function markTurnDiffUndone(id) {
+  const card = document.querySelector(`.turn-diff[data-turn-diff="${CSS.escape(String(id))}"]`);
+  if (!card) return;
+  card.classList.add('undone');
+  const btn = card.querySelector('.td-undo');
+  if (btn) {
+    btn.disabled = true;
+    btn.dataset.done = '1';
+    btn.textContent = '已撤销';
+  }
+  const note = card.querySelector('.td-note');
+  if (note) note.textContent = '本轮的这些文件改动已经恢复（对话未回退）。';
+}
+
+function addTurnDiff(ev) {
+  if (!ev || !Array.isArray(ev.files) || !ev.files.length) return;
+  // 回合结束到快照完成之间可能已经切了会话，旧会话的卡片不要落到新会话里
+  if (ev.sessionId && ev.sessionId !== state.sessionId) return;
+  if (document.querySelector(`.turn-diff[data-turn-diff="${CSS.escape(String(ev.id))}"]`)) return;
+
+  const adds = ev.files.reduce((n, f) => n + (f.additions || 0), 0);
+  const dels = ev.files.reduce((n, f) => n + (f.deletions || 0), 0);
+
+  const card = document.createElement('div');
+  card.className = 'turn-diff';
+  card.dataset.turnDiff = ev.id;
+
+  const head = document.createElement('button');
+  head.className = 'td-head';
+  head.type = 'button';
+  head.setAttribute('aria-expanded', 'false');
+  head.innerHTML =
+    '<svg class="td-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" ' +
+    'stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v12"/><circle cx="18" cy="6" r="2.5"/>' +
+    '<circle cx="6" cy="18" r="2.5"/><path d="M18 8.5a7.5 7.5 0 0 1-7.5 7.5H8.5"/></svg>' +
+    `<span class="td-title">本轮改动 · ${ev.files.length} 个文件</span>` +
+    `<span class="td-stat"><span class="add">+${adds}</span> <span class="del">−${dels}</span></span>` +
+    '<span class="td-chevron">' + CHEVRON_ICON + '</span>';
+
+  const body = document.createElement('div');
+  body.className = 'td-body';
+  body.hidden = true;
+
+  const list = document.createElement('div');
+  list.className = 'td-files';
+  for (const f of ev.files) {
+    const meta = DIFF_STATUS[f.status] || { label: f.status || '?', cls: 'mod', title: '' };
+    const row = document.createElement('div');
+    row.className = 'td-file';
+
+    const badge = document.createElement('span');
+    badge.className = `td-status ${meta.cls}`;
+    badge.textContent = meta.label;
+    badge.title = meta.title;
+
+    const p = document.createElement('span');
+    p.className = 'td-path';
+    p.textContent = f.path;
+    p.title = f.path;
+
+    const num = document.createElement('span');
+    num.className = 'td-num';
+    num.innerHTML = `<span class="add">+${f.additions || 0}</span> <span class="del">−${f.deletions || 0}</span>`;
+
+    row.append(badge, p, num);
+    list.appendChild(row);
+  }
+  body.appendChild(list);
+
+  if (ev.patch) {
+    const pre = document.createElement('pre');
+    pre.className = 'td-patch';
+    pre.textContent = ev.patch;
+    body.appendChild(pre);
+    if (ev.patchTruncated) {
+      const note = document.createElement('div');
+      note.className = 'td-note';
+      note.textContent = 'diff 过长，仅显示开头部分。';
+      body.appendChild(note);
+    }
+  }
+
+  const note = document.createElement('div');
+  note.className = 'td-note';
+  note.textContent = '只回滚文件改动，不会回退 Claude 的对话。';
+  body.appendChild(note);
+
+  const undo = document.createElement('button');
+  undo.className = 'td-undo';
+  undo.type = 'button';
+  undo.textContent = ev.canUndo === false ? '已过期' : '撤销本轮文件改动';
+  undo.disabled = ev.canUndo === false;
+  if (ev.canUndo === false) undo.dataset.done = '1';
+  undo.addEventListener('click', async () => {
+    if (undo.disabled) return;
+    if (!window.confirm(`撤销本轮对 ${ev.files.length} 个文件的改动？\n\n这不会回退对话，也会覆盖你之后对这些文件的修改。`)) return;
+    undo.disabled = true;
+    undo.textContent = '正在撤销…';
+    let res;
+    try {
+      res = await window.api.undoTurn(ev.id);
+    } catch (err) {
+      res = { ok: false, error: String(err?.message || err) };
+    }
+    if (res && res.ok) {
+      undo.dataset.done = '1';
+      undo.textContent = '已撤销';
+      card.classList.add('undone');
+      const n = card.querySelector('.td-note');
+      if (n) n.textContent = '本轮的这些文件改动已经恢复（对话未回退）。';
+      addSystem('已撤销本轮文件改动（对话未回退）。');
+    } else {
+      undo.disabled = false;
+      undo.textContent = '撤销本轮文件改动';
+      showToast(res?.error || '撤销失败', true);
+    }
+  });
+  body.appendChild(undo);
+
+  head.addEventListener('click', () => {
+    const open = body.hidden;
+    body.hidden = !open;
+    head.setAttribute('aria-expanded', String(open));
+    card.classList.toggle('open', open);
+  });
+
+  card.append(head, body);
+  appendNode(card);
+  if (renderAutoScroll) scrollBottom();
+}
 
 // ---------------------------------------------------------------- 输入
 
@@ -2900,7 +3285,7 @@ async function restoreDraft(userEl, draftText, draftImages) {
 
 async function send() {
   const text = inputEl.value.trim();
-  if ((!text && attachments.length === 0) || state.running) return;
+  if (!text && attachments.length === 0) return;
 
   if (!state.cwd) {
     addSystem('尚未选择项目文件夹，请选择一个目录…');
@@ -2910,26 +3295,73 @@ async function send() {
       return;
     }
     state.cwd = folder;
+    applyProjectDefaults(state.cwd, { includeModel: true });
     updateCwd();
+  }
+
+  // 运行中继续回车：进入队列，不打断当前回合
+  if (state.running) {
+    enqueueDraft(inputEl.value, attachments);
+    inputEl.value = '';
+    attachments = [];
+    await renderAttachments();
+    hideSlash();
+    autoResize();
+    return;
+  }
+
+  const draftText = inputEl.value;
+  const draftImages = [...attachments];
+  inputEl.value = '';
+  attachments = [];
+  await renderAttachments();
+  hideSlash();
+  autoResize();
+
+  await deliver({ text: draftText, images: draftImages });
+}
+
+/** 真正发送一条消息；队列复用同一条路径 */
+async function deliver(draft, { fromQueue = false } = {}) {
+  if (state.running) {
+    sendQueue.push(draft);
+    renderQueue();
+    return;
+  }
+
+  const draftText = typeof draft?.text === 'string' ? draft.text : '';
+  const text = draftText.trim();
+  const images = Array.isArray(draft?.images) ? draft.images : [];
+  if (!text && !images.length) return;
+
+  if (!state.cwd) {
+    if (fromQueue) {
+      sendQueue.unshift(draft);
+      renderQueue();
+      addSystem('队列已暂停：请先选择项目文件夹。', true);
+    }
+    return;
   }
 
   perfSendAt = performance.now();
   perfFirstDeltaLogged = false;
   perfLog('ui-send');
 
-  const draftText = inputEl.value;
-  const images = [...attachments];
-  const draftImages = [...attachments];
-
   // 先进入 running，避免渲染附件/启动/发送的 await 期间被重复提交
   setRunning(true);
   resetStream();
+  disableTurnDiffUndo();
   let userEl = null;
   try {
     userEl = await addUserMessage(text, images);
   } catch {
     setRunning(false);
-    await restoreDraft(null, draftText, draftImages);
+    if (fromQueue) {
+      sendQueue.unshift(draft);
+      renderQueue();
+    } else {
+      await restoreDraft(null, draftText, [...images]);
+    }
     addSystem('渲染附件失败，消息未发送。', true);
     return;
   }
@@ -2937,12 +3369,6 @@ async function send() {
   setTimeout(() => {
     if (state.running) showWorking('等待模型响应…');
   }, 400);
-
-  inputEl.value = '';
-  attachments = [];
-  await renderAttachments();
-  hideSlash();
-  autoResize();
 
   let res;
   try {
@@ -2958,7 +3384,12 @@ async function send() {
     setRunning(false);
     hideWorking();
     setStatus('idle');
-    await restoreDraft(userEl, draftText, draftImages);
+    if (fromQueue) {
+      sendQueue.unshift(draft);
+      renderQueue();
+    } else {
+      await restoreDraft(userEl, draftText, [...images]);
+    }
     const detail = res && res.error ? `：${res.error}` : '，请确认 claude 在 PATH 中';
     addSystem(`启动 Claude 失败${detail}。`, true);
     return;
@@ -2974,7 +3405,12 @@ async function send() {
     setRunning(false);
     hideWorking();
     setStatus('idle');
-    await restoreDraft(userEl, draftText, draftImages);
+    if (fromQueue) {
+      sendQueue.unshift(draft);
+      renderQueue();
+    } else {
+      await restoreDraft(userEl, draftText, [...images]);
+    }
     addSystem('消息发送失败：Claude 进程未就绪，请重试。', true);
   }
 }
@@ -3060,6 +3496,8 @@ $('stop').addEventListener('click', () => {
   hidePermission();
   questionQueue = [];
   hideQuestion();
+  sendQueue = [];
+  renderQueue();
   resetStream();
   finalizeTurn(currentTurn, { failed: true });
   setRunning(false);
@@ -3178,17 +3616,138 @@ $('question-overlay').addEventListener('keydown', (e) => {
   }
 });
 
-// ---------------------------------------------------------------- 启动
+// ---------------------------------------------------------------- 启动 / 刷新恢复
 
-setStatus('idle');
-showEmpty();
-updateCwd();
-updateModeLabel();
-updateScrollButton();
-initTheme();
-initModels();
-loadSessions();
-inputEl.focus();
+function flushLiveEvents(afterSeq = 0) {
+  liveEventsReady = true;
+  const queued = liveEventQueue;
+  liveEventQueue = [];
+  for (const ev of queued) {
+    if (!afterSeq || (ev.seq || 0) > afterSeq) handleEvent(ev);
+  }
+}
+
+/**
+ * 渲染进程刷新后，主进程仍持有 CLI 进程。这里恢复当前会话：
+ * 先渲染已完成的历史，再回放进行中回合的事件（含权限卡片和流式文本）。
+ */
+async function restoreRuntimeSnapshot() {
+  if (!window.api || typeof window.api.snapshot !== 'function') {
+    flushLiveEvents(0);
+    return false;
+  }
+
+  let snap = null;
+  try {
+    snap = await window.api.snapshot();
+  } catch (err) {
+    console.error('[restore] snapshot failed', err);
+  }
+  if (!snap || !snap.sessionId) {
+    flushLiveEvents(0);
+    return false;
+  }
+
+  state = {
+    ...state,
+    sessionId: snap.sessionId,
+    cwd: snap.cwd || state.cwd,
+    resumeId: snap.sessionId,
+    running: !!snap.running,
+    model: snap.model || null,
+    pendingModel: null,
+    permissionMode: snap.permissionMode || state.permissionMode,
+  };
+  setSessionTitle(baseName(snap.cwd) || '会话');
+  updateCwd();
+  updateModeLabel();
+  updateModelLabel();
+  setActive(snap.sessionId);
+  setStatus(snap.status || (snap.running ? 'running' : 'idle'));
+  setRunning(!!snap.running);
+
+  let items = [];
+  try {
+    const h = await window.api.history(snap.sessionId);
+    items = Array.isArray(h?.items) ? h.items : [];
+    if (!state.cwd && h?.cwd) {
+      state.cwd = h.cwd;
+      updateCwd();
+    }
+  } catch (err) {
+    console.error('[restore] history failed', err);
+  }
+
+  const events = Array.isArray(snap.events) ? snap.events : [];
+  const userEv = events.find((e) => e.type === 'user-local');
+
+  // 进行中的用户消息可能已经写进 jsonl；以回放事件为准，避免重复
+  if (userEv) {
+    const want = (userEv.text || '').trim();
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i].kind === 'user' && (items[i].text || '').trim() === want) {
+        items = items.slice(0, i);
+        break;
+      }
+    }
+  }
+
+  resetTurns();
+  clearMessages();
+  if (items.length) renderHistoryItems(items, messagesEl, { autoScroll: false });
+
+  // 先按快照恢复状态；回放的事件（尤其是 result）可以再覆盖它
+  setStatus(snap.status || (snap.running ? 'running' : 'idle'));
+  setRunning(!!snap.running);
+
+  for (const ev of events) handleEvent(ev);
+  flushLiveEvents(snap.seq || 0);
+
+  // 再读一次快照，补上"页面加载中"这一小段可能漏掉的事件
+  try {
+    const again = await window.api.snapshot();
+    if (again) {
+      for (const ev of again.events || []) handleEvent(ev);
+      if ((again.seq || 0) >= lastEventSeq) {
+        if (again.status) setStatus(again.status);
+        setRunning(!!again.running);
+      }
+    }
+  } catch { /* 追赶失败不影响已恢复的内容 */ }
+
+  if (state.running) {
+    showWorking(state.status === 'waiting-permission' ? '等待你的授权…' : '等待模型响应…');
+  }
+  loadSessions();
+  scrollBottom();
+  if (!items.length && !events.length) showEmpty();
+  return true;
+}
+
+async function boot() {
+  setStatus('idle');
+  showEmpty();
+  updateCwd();
+  updateModeLabel();
+  updateScrollButton();
+  initTheme();
+  initModels();
+  loadSessions();
+
+  let restored = false;
+  try {
+    restored = await restoreRuntimeSnapshot();
+  } catch (err) {
+    console.error('[restore] failed', err);
+    flushLiveEvents(0);
+  }
+  if (!restored) {
+    flushLiveEvents(0);
+    inputEl.focus();
+  }
+}
+
+boot();
 
 // 端到端测试：自动发一条不需要工具的问候
 if (E2E) {
@@ -3198,8 +3757,17 @@ if (E2E) {
   updateCwd();
   setTimeout(() => window.api.e2eDone(), 60000);
 
+  const reloaded = params.get('reload') === '1' && sessionStorage.getItem('cds.e2e.reloaded') === '1';
+  if (reloaded) {
+    setTimeout(() => {
+      const msgs = [...messagesEl.querySelectorAll('.msg')]
+        .map((el) => `${el.className}: ${el.innerText.trim().slice(0, 50)}`);
+      console.log('[e2e] restored', JSON.stringify(msgs), 'running=', state.running, 'session=', state.sessionId);
+    }, 1200);
+  }
+
   // enter=1：由主进程模拟真实按键，此处不自动发送
-  if (params.get('enter') !== '1') {
+  if (params.get('enter') !== '1' && !reloaded) {
     setTimeout(async () => {
       const cmds = await window.api.listCommands(cwd);
       console.log('[e2e] commands', JSON.stringify(cmds.map((c) => `${c.scope}:${c.name}`)));
@@ -3238,6 +3806,11 @@ if (E2E) {
 
       inputEl.value = prompt;
       await send();
+      if (params.get('queue') === '1') {
+        inputEl.value = '再回复两个字：好的';
+        await send();
+        console.log('[e2e] queued length=', sendQueue.length, 'running=', state.running);
+      }
       console.log('[e2e] working visible=', !$('working').hidden, 'text=', $('working-text').textContent);
       console.log('[e2e] mode-label', $('mode-btn').textContent, 'theme', state.theme);
 

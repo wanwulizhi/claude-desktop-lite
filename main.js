@@ -10,8 +10,8 @@
  *  4. 把用户决定写回 stdin (control_response)
  */
 
-const { app, BrowserWindow, ipcMain, dialog, shell, nativeTheme, session, nativeImage, screen } = require('electron');
-const { spawn } = require('child_process');
+const { app, BrowserWindow, ipcMain, dialog, shell, nativeTheme, session, nativeImage, screen, Notification } = require('electron');
+const { spawn, execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -25,6 +25,10 @@ const HISTORY_CACHE_MAX = 4;
 const INIT_TIMEOUT_MS = 20000;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const TOOL_RESULT_LIMIT = 50000;
+/** 渲染进程刷新时用于恢复当前回合的事件上限（增量文本会合并，不会一 token 一条） */
+const SNAPSHOT_EVENT_LIMIT = 5000;
+const MAX_DIFF_PATCH = 400 * 1024;
+const GIT_TIMEOUT_MS = 12000;
 
 /** 会话列表的标题/cwd 缓存：文件 mtime+size 不变就不重读头部 */
 const sessionMetaCache = new Map();
@@ -34,6 +38,10 @@ const historyCache = new Map();
 let win = null;
 /** 当前唯一的会话进程 */
 let runtime = null; // { child, key, sessionId, cwd, resumeId }
+/** 所有发往渲染进程的事件序号，用于刷新后去重 */
+let eventSeq = 0;
+/** 最近一轮的 Git 快照，只保留最新一轮，撤销后失效 */
+let lastCheckpoint = null;
 
 const PERF = !!process.env.CDS_PERF;
 function perf(label, extra = '') {
@@ -101,6 +109,7 @@ function createWindow() {
   });
   win.once('ready-to-show', () => win.show());
   win.on('close', saveWindowState);
+  win.on('focus', () => { if (win && !win.isDestroyed()) win.flashFrame(false); });
   const e2e = !!(process.env.CDS_E2E || process.env.CDS_E2E_ENTER);
   const query = e2e
     ? {
@@ -113,6 +122,10 @@ function createWindow() {
         prewarm: process.env.CDS_E2E_PREWARM ? '1' : '',
         switch: process.env.CDS_E2E_SWITCH ? '1' : '',
         yolo: process.env.CDS_E2E_YOLO ? '1' : '',
+        undo: process.env.CDS_E2E_UNDO ? '1' : '',
+        reload: process.env.CDS_E2E_RELOAD ? '1' : '',
+        queue: process.env.CDS_E2E_QUEUE ? '1' : '',
+        deny: process.env.CDS_E2E_DENY ? '1' : '',
       }
     : undefined;
   if (process.env.CDS_E2E_ENTER) query.enter = '1';
@@ -235,7 +248,252 @@ app.on('window-all-closed', () => {
 app.on('before-quit', stopRuntime);
 
 function send(type, data = {}) {
-  if (win && !win.isDestroyed()) win.webContents.send('chat:event', { type, ...data });
+  const ev = { type, ...data, seq: ++eventSeq };
+
+  // 只缓存“当前进行中的回合”，供渲染进程刷新后恢复；完成后由历史文件接管
+  if (runtime?.turnActive) {
+    const events = runtime.turnEvents;
+    const last = events[events.length - 1];
+    if (type === 'stream' && data.phase === 'delta' &&
+        last?.type === 'stream' && last.phase === 'delta') {
+      last.text += data.text;
+    } else {
+      events.push(ev);
+      if (events.length > SNAPSHOT_EVENT_LIMIT) {
+        events.splice(0, events.length - SNAPSHOT_EVENT_LIMIT);
+      }
+    }
+  }
+
+  if (type === 'status') {
+    if (runtime) runtime.status = data.state;
+    if (win && !win.isDestroyed()) {
+      if (data.state === 'waiting-permission' && !win.isFocused()) win.flashFrame(true);
+      else if (data.state === 'running' || data.state === 'ready' || data.state === 'idle') {
+        win.flashFrame(false);
+      }
+    }
+  }
+
+  if (win && !win.isDestroyed()) win.webContents.send('chat:event', ev);
+}
+
+/** 窗口不在前台时弹系统通知；点击回到窗口 */
+let lastNotify = { key: '', at: 0 };
+function notifyUser(title, body) {
+  if (!win || win.isDestroyed() || win.isFocused()) return;
+  const now = Date.now();
+  const key = `${title}|${body}`;
+  if (lastNotify.key === key && now - lastNotify.at < 2000) return;
+  lastNotify = { key, at: now };
+  if (!Notification.isSupported()) return;
+  const note = new Notification({ title, body });
+  note.on('click', () => {
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
+  note.show();
+}
+
+// ---------------------------------------------------------------- Git 快照
+//
+// 每轮开始前用临时 index 把整个工作区写成一个 tree，回合结束后再写一次。
+// 两个 tree 相减就是"这一轮改了什么"，不需要往用户分支加 commit，也不动真实 index。
+
+function runGit(cwd, args, opts = {}) {
+  return new Promise((resolve) => {
+    execFile('git', args, {
+      cwd,
+      env: { ...process.env, ...(opts.env || {}) },
+      timeout: opts.timeout || GIT_TIMEOUT_MS,
+      windowsHide: true,
+      maxBuffer: 32 * 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      resolve({
+        ok: !error,
+        stdout: stdout || '',
+        stderr: stderr || '',
+        error: error ? (error.message || String(error)) : null,
+      });
+    });
+  });
+}
+
+async function gitRepoRoot(cwd) {
+  if (!cwd) return null;
+  const r = await runGit(cwd, ['rev-parse', '--show-toplevel']);
+  return r.ok ? r.stdout.trim() || null : null;
+}
+
+/** 用临时 index 抓取工作区快照；返回 tree SHA，失败返回 null */
+async function snapshotWorktree(root) {
+  const indexFile = path.join(
+    os.tmpdir(),
+    `cds-index-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  );
+  const env = { GIT_INDEX_FILE: indexFile };
+  try {
+    let r = await runGit(root, ['read-tree', 'HEAD'], { env });
+    if (!r.ok) r = await runGit(root, ['read-tree', '--empty'], { env });
+    if (!r.ok) return null;
+
+    r = await runGit(root, ['add', '-A'], { env, timeout: 20000 });
+    if (!r.ok) return null;
+
+    r = await runGit(root, ['write-tree'], { env });
+    return r.ok ? r.stdout.trim() || null : null;
+  } finally {
+    fs.promises.unlink(indexFile).catch(() => {});
+  }
+}
+
+/** 解析 `git diff --name-status -z` */
+function parseNameStatus(raw) {
+  const parts = String(raw || '').split('\0');
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const status = parts[i];
+    if (!status) continue;
+    if (status[0] === 'R' || status[0] === 'C') {
+      const oldPath = parts[++i];
+      const newPath = parts[++i];
+      if (newPath) out.push({ status: status[0], oldPath, path: newPath });
+    } else {
+      const p = parts[++i];
+      if (p) out.push({ status: status[0], path: p });
+    }
+  }
+  return out;
+}
+
+function parseNumstat(raw) {
+  const map = new Map();
+  for (const line of String(raw || '').split('\n')) {
+    const m = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(line);
+    if (!m) continue;
+    map.set(m[3], {
+      additions: m[1] === '-' ? 0 : Number(m[1]),
+      deletions: m[2] === '-' ? 0 : Number(m[2]),
+    });
+  }
+  return map;
+}
+
+async function createTurnCheckpoint(cwd) {
+  // 新一轮开始后，上一轮的撤销立即失效
+  lastCheckpoint = null;
+  const root = await gitRepoRoot(cwd);
+  if (!root) return null;
+  const baselineTree = await snapshotWorktree(root);
+  if (!baselineTree) return null;
+  return {
+    id: `turn-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    root,
+    baselineTree,
+  };
+}
+
+/** 回合结束后计算本轮改动；只有仍属于当前回合时才允许撤销 */
+async function finishTurnCheckpoint(rt) {
+  const cp = rt?.checkpoint;
+  if (!cp) return;
+  if (rt.turnDiffBusy) return; // 保留 checkpoint，下一个 result 再算
+  rt.checkpoint = null;
+  rt.turnDiffBusy = true;
+  try {
+    const afterTree = await snapshotWorktree(cp.root);
+    if (!afterTree || afterTree === cp.baselineTree) return;
+
+    const [names, nums, patch] = await Promise.all([
+      runGit(cp.root, ['diff', '--name-status', '-z', cp.baselineTree, afterTree]),
+      runGit(cp.root, ['diff', '--numstat', cp.baselineTree, afterTree]),
+      runGit(cp.root, ['diff', '--no-color', cp.baselineTree, afterTree], { timeout: 20000 }),
+    ]);
+    if (!names.ok) return;
+
+    const entries = parseNameStatus(names.stdout);
+    if (!entries.length) return;
+    // 切了会话或已经开了新回合时，旧回合的卡片不再插入当前对话
+    const sameTurn = !rt.currentTurnId || rt.currentTurnId === cp.id;
+    const stillCurrent = (!runtime || runtime === rt) && sameTurn;
+    if (!stillCurrent) return;
+    const numMap = parseNumstat(nums.stdout);
+    const files = entries.map((e) => ({
+      path: e.path,
+      oldPath: e.oldPath,
+      status: e.status,
+      additions: numMap.get(e.path)?.additions || 0,
+      deletions: numMap.get(e.path)?.deletions || 0,
+    }));
+    lastCheckpoint = {
+      id: cp.id,
+      root: cp.root,
+      baselineTree: cp.baselineTree,
+      afterTree,
+      createdAt: Date.now(),
+    };
+
+    const fullPatch = patch.ok ? patch.stdout : '';
+    const patchText = fullPatch.slice(0, MAX_DIFF_PATCH);
+    send('turn-diff', {
+      id: cp.id,
+      sessionId: rt.sessionId || null,
+      files,
+      patch: patchText,
+      patchTruncated: fullPatch.length > patchText.length,
+      canUndo: stillCurrent,
+    });
+  } finally {
+    rt.turnDiffBusy = false;
+  }
+}
+
+function safeWorktreePath(root, rel) {
+  if (typeof rel !== 'string' || !rel) return null;
+  const rootAbs = path.resolve(root);
+  const abs = path.resolve(rootAbs, rel);
+  const inside = path.relative(rootAbs, abs);
+  if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) return null;
+  return abs;
+}
+
+async function restoreFromTree(root, tree, rel) {
+  if (!safeWorktreePath(root, rel)) return;
+  await runGit(root, ['restore', `--source=${tree}`, '--worktree', '--', rel]);
+}
+
+async function removeAddedFile(root, rel) {
+  const abs = safeWorktreePath(root, rel);
+  if (!abs) return;
+  // 先清掉 index 里可能存在的记录，再删工作区文件
+  await runGit(root, ['rm', '--cached', '--ignore-unmatch', '-q', '--', rel]);
+  await fs.promises.rm(abs, { force: true }).catch(() => {});
+}
+
+async function undoTurn(id) {
+  const cp = lastCheckpoint;
+  if (!cp || cp.id !== id) return { ok: false, error: '这一轮的改动已不可撤销' };
+
+  const res = await runGit(cp.root, ['diff', '--name-status', '-z', cp.baselineTree, cp.afterTree]);
+  if (!res.ok) return { ok: false, error: '读取改动失败' };
+
+  for (const e of parseNameStatus(res.stdout)) {
+    if (e.status === 'A' || e.status === 'C') {
+      await removeAddedFile(cp.root, e.path);
+    } else if (e.status === 'R') {
+      await removeAddedFile(cp.root, e.path);
+      await restoreFromTree(cp.root, cp.baselineTree, e.oldPath);
+    } else {
+      // M / D / T：从基线 tree 恢复工作区文件
+      await restoreFromTree(cp.root, cp.baselineTree, e.path);
+    }
+  }
+
+  lastCheckpoint = null;
+  send('turn-diff-undone', { id });
+  return { ok: true };
 }
 
 /** 只允许 http(s) 外链交给系统浏览器 */
@@ -791,6 +1049,15 @@ function startRuntime({ cwd, resumeId, permissionMode }) {
     permissionMode: wanted,
     launchedBypass: wanted === 'bypassPermissions',
     initTimer: null,
+    status: 'starting',
+    model: null,
+    // 刷新恢复：保留最近一轮的事件（完成后也保留到下一轮），以及这一轮的 Git 快照
+    turnActive: false,
+    turnEvents: [],
+    hadUserMessage: false,
+    checkpoint: null,
+    currentTurnId: null,
+    turnDiffBusy: false,
   };
   send('status', { state: 'starting' });
   perf('spawn-called');
@@ -856,6 +1123,7 @@ function handleEvent(ev, child) {
         if (runtime) {
           if (runtime.initTimer) { clearTimeout(runtime.initTimer); runtime.initTimer = null; }
           runtime.sessionId = ev.session_id;
+          if (ev.model) runtime.model = ev.model;
           // 新会话建立后，key 以真实 session id 为准，后续 start 才能复用进程
           runtime.key = `${runtime.cwd}|${ev.session_id}`;
         }
@@ -913,6 +1181,16 @@ function handleEvent(ev, child) {
         numTurns: ev.num_turns,
         result: typeof ev.result === 'string' ? ev.result.slice(0, 2000) : undefined,
       });
+      notifyUser(ev.is_error ? 'Claude 运行结束' : 'Claude 已完成本轮',
+        String(ev.result || '').slice(0, 120) || '点击查看回复');
+      // 保留这一轮的事件缓存：刷新发生在结果之后时，仍能完整重建最后一轮
+      if (runtime) {
+        const rt = runtime;
+        const settledTurnId = rt.currentTurnId;
+        void finishTurnCheckpoint(rt)
+          .catch(() => {})
+          .finally(() => send('turn-settled', { id: settledTurnId }));
+      }
       send('status', { state: 'idle' });
       break;
     }
@@ -970,7 +1248,9 @@ function handleControlRequest(ev, child) {
       toolUseId: req.tool_use_id,
       input: req.input || {},
       questions: (req.input && Array.isArray(req.input.questions)) ? req.input.questions : [],
+      agentId: req.agent_id || req.agentId || null,
     });
+    notifyUser('Claude 想问你', '有一个问题需要你回答');
     send('status', { state: 'waiting-permission' });
     return;
   }
@@ -982,8 +1262,18 @@ function handleControlRequest(ev, child) {
     suggestions: req.permission_suggestions || [],
     decisionReason: req.decision_reason,
     toolUseId: req.tool_use_id,
+    agentId: req.agent_id || req.agentId || null,
   });
+  notifyUser('Claude 等待授权', `${req.tool_name || '工具调用'} 需要你批准`);
   send('status', { state: 'waiting-permission' });
+}
+
+/** 已经回答的权限/提问不再出现在刷新恢复的事件里 */
+function dropBufferedEvent(type, requestId) {
+  if (!runtime?.turnEvents?.length) return;
+  runtime.turnEvents = runtime.turnEvents.filter(
+    (e) => !(e.type === type && e.requestId === requestId)
+  );
 }
 
 /** 回答 AskUserQuestion：把选项写进 updatedInput.answers（问题文本 -> 答案） */
@@ -1026,13 +1316,15 @@ function sendQuestionAnswer({ requestId, toolUseId, input, answers, annotations 
     },
   };
   if (!writeStdin(response)) return false;
+  dropBufferedEvent('question', requestId);
   send('status', { state: 'running' });
   return true;
 }
 
-function sendPermissionResponse({ requestId, approved, always, toolUseId, suggestions, input }) {
+function sendPermissionResponse({ requestId, approved, always, toolUseId, suggestions, input, reason }) {
   if (!runtime?.child?.stdin || runtime.child.stdin.destroyed) return;
 
+  const note = typeof reason === 'string' ? reason.trim().slice(0, 500) : '';
   const response = approved
 
     ? {
@@ -1056,14 +1348,17 @@ function sendPermissionResponse({ requestId, approved, always, toolUseId, sugges
           request_id: requestId,
           response: {
             behavior: 'deny',
-            message: '用户拒绝了该操作',
+            message: note ? `用户拒绝了该操作：${note}` : '用户拒绝了该操作',
             interrupt: true,
             toolUseID: toolUseId,
           },
         },
       };
 
-  if (writeStdin(response)) send('status', { state: 'running' });
+  if (writeStdin(response)) {
+    dropBufferedEvent('permission', requestId);
+    send('status', { state: 'running' });
+  }
 }
 
 function setModel(model) {
@@ -1175,6 +1470,10 @@ async function sendUserMessage(input) {
   if (!content.length) return false;
   if (runtime !== rt) return false;
 
+  // 发送前抓一份工作区快照；不是 Git 仓库或 git 不可用时静默跳过
+  const checkpoint = await createTurnCheckpoint(rt.cwd);
+  if (runtime !== rt) return false;
+
   const payload = {
     type: 'user',
     session_id: rt.sessionId || '',
@@ -1182,6 +1481,20 @@ async function sendUserMessage(input) {
     parent_tool_use_id: null,
   };
   if (!writeStdin(payload)) return false;
+
+  // 从这里开始缓存事件，渲染进程刷新后可以恢复当前回合
+  rt.checkpoint = checkpoint;
+  rt.currentTurnId = checkpoint?.id || null;
+  rt.turnActive = true;
+  rt.hadUserMessage = true;
+  const imageCount = content.filter((c) => c.type === 'image').length;
+  rt.turnEvents = [{
+    type: 'user-local',
+    text: text.trim() || (imageCount ? '（图片）' : ''),
+    imageCount,
+    seq: ++eventSeq,
+  }];
+
   rt.sendAt = Date.now();
   rt.firstDeltaAt = 0;
   perf('stdin-write', `chars=${text.length}`);
@@ -1259,6 +1572,23 @@ ipcMain.handle('chat:send', (_e, payload) => sendUserMessage(payload));
 ipcMain.on('chat:permission', (_e, payload) => sendPermissionResponse(payload));
 ipcMain.on('chat:answerQuestion', (_e, payload) => sendQuestionAnswer(payload || {}));
 ipcMain.on('chat:stop', () => stopRuntime());
+
+/** 渲染进程刷新后恢复：当前会话 + 进行中回合的事件 */
+ipcMain.handle('chat:snapshot', () => {
+  if (!runtime || !runtime.sessionId || !runtime.hadUserMessage) return null;
+  const status = runtime.status || 'idle';
+  return {
+    sessionId: runtime.sessionId,
+    cwd: runtime.cwd,
+    status,
+    running: status === 'starting' || status === 'running' || status === 'waiting-permission',
+    model: runtime.model || null,
+    permissionMode: runtime.permissionMode,
+    seq: eventSeq,
+    events: runtime.turnEvents.slice(),
+  };
+});
+ipcMain.handle('chat:undoTurn', (_e, id) => undoTurn(id));
 
 ipcMain.on('shell:openExternal', (_e, url) => openExternalSafe(url));
 

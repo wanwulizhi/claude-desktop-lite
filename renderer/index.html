@@ -147,6 +147,7 @@
             <svg class="icon"><use href="#i-chevron-down"></use></svg>
             <span>回到底部</span>
           </button>
+          <div id="queue" class="queue" hidden></div>
           <div id="attachments" class="attachments" hidden></div>
           <div id="slash-menu" class="slash-menu" hidden></div>
           <div id="mode-menu" class="slash-menu mode-menu" hidden></div>
@@ -236,9 +237,12 @@
         <div class="perm-heading">
           <div class="perm-title">Claude 想执行 <span id="perm-tool" class="tool-name"></span></div>
           <div id="perm-reason" class="perm-reason"></div>
+          <div id="perm-agent" class="perm-agent" hidden></div>
         </div>
       </div>
       <pre id="perm-input" class="perm-input"></pre>
+      <input id="perm-note" class="perm-note" type="text" maxlength="500"
+             placeholder="拒绝原因（可选，会回传给 Claude）" />
       <div class="perm-actions">
         <button id="perm-deny" class="btn-ghost" type="button">拒绝</button>
         <button id="perm-always" class="btn-ghost" type="button" hidden>始终允许</button>
