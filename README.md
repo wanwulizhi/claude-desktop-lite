@@ -43,8 +43,8 @@ npm install
 npm start
 ```
 
-也可以直接下载 [Release v0.5.0](https://github.com/wanwulizhi/claude-desktop-lite/releases/latest)
-中的 `Claude.Desktop.Lite.Setup.0.5.0.exe`（未签名，SmartScreen 提示时选择「更多信息 → 仍要运行」）。
+也可以直接下载 [Release v0.5.1](https://github.com/wanwulizhi/claude-desktop-lite/releases/latest)
+中的 `Claude.Desktop.Lite.Setup.0.5.1.exe`（未签名，SmartScreen 提示时选择「更多信息 → 仍要运行」）。
 
 ## 已实现
 
@@ -149,7 +149,7 @@ claude --resume <session-id>
 
 ```bash
 npm run pack   # 解包版：dist/win-unpacked/Claude Desktop Lite.exe
-npm run dist   # NSIS 安装包：dist/Claude.Desktop.Lite.Setup.0.5.0.exe
+npm run dist   # NSIS 安装包：dist/Claude.Desktop.Lite.Setup.0.5.1.exe
 ```
 
 国内网络需要镜像：
