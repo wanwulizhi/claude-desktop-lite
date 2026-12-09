@@ -756,6 +756,8 @@ async function parseHistoryFile(file) {
 
   const items = [];
   let cwd = '';
+  // 最近一次请求实际带上的上下文 token 数（input + cache read + cache write）
+  let contextTokens = 0;
   const push = (item) => items.push(item);
   const onCwd = (value) => { cwd = value; };
 
@@ -768,13 +770,22 @@ async function parseHistoryFile(file) {
       if (!line.trim()) continue;
       let rec;
       try { rec = JSON.parse(line); } catch { continue; }
+      const u = rec.type === 'assistant' ? rec.message?.usage : null;
+      if (u) {
+        const total = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+        if (total > 0) contextTokens = total;
+      }
+      if (rec.type === 'system' && rec.subtype === 'compact_boundary' && rec.compact_metadata) {
+        const post = rec.compact_metadata.post_tokens;
+        if (Number.isFinite(post)) contextTokens = post;
+      }
       appendHistoryRecord(rec, push, onCwd);
     }
   } catch { /* 返回已经解析的部分 */ }
 
   if (!cwd) cwd = findCwdInHead(file);
 
-  const entry = { mtimeMs: st.mtimeMs, size: st.size, items, cwd };
+  const entry = { mtimeMs: st.mtimeMs, size: st.size, items, cwd, contextTokens };
   historyCache.set(file, entry);
   if (historyCache.size > HISTORY_CACHE_MAX) {
     historyCache.delete(historyCache.keys().next().value);
@@ -804,7 +815,7 @@ function findSessionFile(sessionId) {
  *  - 传 before：返回 nextBefore 之前的一页
  */
 async function loadHistory(sessionId, opts = {}) {
-  const empty = { id: sessionId, cwd: '', items: [], hasMore: false, nextBefore: 0, total: 0 };
+  const empty = { id: sessionId, cwd: '', items: [], hasMore: false, nextBefore: 0, total: 0, contextTokens: 0 };
   if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) return empty;
   const file = findSessionFile(sessionId);
   if (!file) return empty;
@@ -831,6 +842,7 @@ async function loadHistory(sessionId, opts = {}) {
     hasMore: start > 0,
     nextBefore: start,
     total,
+    contextTokens: entry.contextTokens || 0,
   };
 }
 
@@ -970,6 +982,19 @@ function writeStdin(payload) {
   }
 }
 
+/**
+ * CLI 在收到第一条用户消息之前不会发 init（预热进程可以一直空闲），
+ * 所以超时只能从写入消息后开始算；否则空闲预热会被误判为初始化失败。
+ */
+function armInitTimeout(rt) {
+  if (!rt || rt.sessionId || rt.initTimer) return;
+  rt.initTimer = setTimeout(() => {
+    if (runtime !== rt || rt.sessionId) return;
+    send('error', { message: `Claude CLI 初始化超时（${INIT_TIMEOUT_MS / 1000} 秒），请检查登录状态或网络。` });
+    stopRuntime();
+  }, INIT_TIMEOUT_MS);
+}
+
 function startRuntime({ cwd, resumeId, permissionMode }) {
   if (resumeId && (typeof resumeId !== 'string' || !SESSION_ID_RE.test(resumeId))) {
     send('error', { message: '无效的会话 ID，已取消启动。' });
@@ -1063,12 +1088,7 @@ function startRuntime({ cwd, resumeId, permissionMode }) {
   perf('spawn-called');
   child.on('spawn', () => perf('process-spawned', `+${Date.now() - spawnAt}ms pid=${child.pid}`));
 
-  // CLI 一直不 init（登录失效、网络卡住）时不能让界面永远停在“启动中”
-  runtime.initTimer = setTimeout(() => {
-    if (runtime?.child !== child || runtime.sessionId) return;
-    send('error', { message: `Claude CLI 初始化超时（${INIT_TIMEOUT_MS / 1000} 秒），请检查登录状态或网络。` });
-    stopRuntime();
-  }, INIT_TIMEOUT_MS);
+  // 初始化超时由 armInitTimeout() 在首条消息写入后开始计时（预热进程不超时）
 
   child.on('error', (err) => {
     // 只处理当前进程；已被替换的旧进程错误不打扰新会话
@@ -1134,6 +1154,16 @@ function handleEvent(ev, child) {
           tools: ev.tools,
         });
         send('status', { state: 'ready' });
+      } else if (ev.subtype === 'compact_boundary') {
+        // /compact 完成：把压缩前后的上下文大小告诉界面
+        const meta = ev.compact_metadata || {};
+        send('compact', {
+          trigger: meta.trigger,
+          preTokens: meta.pre_tokens,
+          postTokens: meta.post_tokens,
+          droppedTokens: meta.cumulative_dropped_tokens,
+          durationMs: meta.duration_ms,
+        });
       }
       break;
     }
@@ -1201,6 +1231,11 @@ function handleEvent(ev, child) {
         if (runtime) runtime.streamMessageId = e.message?.id || null;
         perf('message-start', `+${Date.now() - (runtime?.sendAt || Date.now())}ms`);
         send('stream', { phase: 'start', messageId: e.message?.id || null });
+      } else if (e.type === 'content_block_start' && e.content_block?.type === 'thinking') {
+        // 推理模型的思考过程也是流式的，转发给界面实时展示
+        send('stream', { phase: 'thinking-start' });
+      } else if (e.type === 'content_block_delta' && e.delta?.type === 'thinking_delta') {
+        if (e.delta.thinking) send('stream', { phase: 'thinking', text: e.delta.thinking });
       } else if (e.type === 'content_block_delta' && e.delta?.type === 'text_delta') {
         if (runtime && !runtime.firstDeltaAt) {
           runtime.firstDeltaAt = Date.now();
@@ -1497,6 +1532,7 @@ async function sendUserMessage(input) {
 
   rt.sendAt = Date.now();
   rt.firstDeltaAt = 0;
+  armInitTimeout(rt);
   perf('stdin-write', `chars=${text.length}`);
   send('status', { state: 'running' });
   return true;

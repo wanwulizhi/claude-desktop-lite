@@ -59,7 +59,7 @@ npm start
 - 项目 + 会话侧栏：直接读 `~/.claude/projects/**/*.jsonl`，支持浏览、`--resume` 与右键删除（含确认，默认移入回收站）
 - **附件**：📎 选择、拖拽、剪贴板粘贴图片；非图片文件拖入会转成 `@路径` 引用
 - **斜杠命令补全**：扫描 `~/.claude/commands` 与 `<项目>/.claude/commands`；另带 4 个内置提示模板
-- **模型切换**：右上角下拉选择（读取 `settings.json` 的模型别名），通过 CLI 的 `set_model` 控制消息**会话内即时生效**；也支持 `/model`、`/clear`、`/help` 客户端命令
+- **模型切换**：右上角下拉选择（读取 `settings.json` 的模型别名），通过 CLI 的 `set_model` 控制消息**会话内即时生效**；也支持 `/model`、`/compact`、`/clear`、`/help` 客户端命令
 - **完整 GFM Markdown**：标题、粗体/斜体/删除线、行内代码、链接、有序/无序/任务列表、表格、引用、代码块（语言标签 + 一键复制 + Prism 语法高亮）
 - **权限模式选择**：输入框左侧切换 标准 / 接受编辑 / 计划 / YOLO，支持会话内热切换
 - **主题切换**：右上角按钮选择 跟随系统 / 亮色 / 暗色，选择会记住
@@ -217,7 +217,7 @@ shot-dark.png        暗色主题截图
 
 ## 关于 CLI 内建命令
 
-Claude Code 的 `/model`、`/clear`、`/help`、`/compact` 等内建命令由**交互式终端界面**处理，
+Claude Code 的 `/model`、`/clear`、`/help` 等内建命令由**交互式终端界面**处理，
 在 stream-json / SDK 模式下不会生效（会被当成普通文本发给模型）。
 因此这些命令由 GUI 自己实现：
 
@@ -226,6 +226,9 @@ Claude Code 的 `/model`、`/clear`、`/help`、`/compact` 等内建命令由**�
 | `/model` | 打开右上角模型下拉 |
 | `/clear` | 开始新对话（保留项目目录） |
 | `/help` | 列出可用命令 |
+| `/compact` | 把 `/compact` 发给 CLI 压缩当前会话上下文（该命令在 stream-json 下可用） |
+
+打开上下文超过 120k tokens 的历史会话时会提示先 `/compact`，压缩后续聊首字更快、费用更低。
 
 自定义命令（`.claude/commands/*.md`）不受影响，由 CLI 正常展开。
 

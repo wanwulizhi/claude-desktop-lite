@@ -71,6 +71,9 @@ let renderAutoScroll = true;
 let streamState = null; // { id, text, el, raf }
 let lastStreamed = null; // { id, text } —— 用于和完整 assistant 消息去重
 
+// 实时思考块：增量渲染在过程组里，完整 thinking 块到达时复用同一节点
+let liveThinking = null; // { pre, text, timer }
+
 // 附件与斜杠命令
 const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'];
 let attachments = [];
@@ -82,6 +85,7 @@ let slashActive = 0;
 // 客户端命令：由 GUI 自己实现（CLI 内建命令在 stream-json 模式下不会生效）
 const CLIENT_COMMANDS = [
   { name: 'model', scope: 'client', kind: 'client', description: '切换模型（会话内即时生效）' },
+  { name: 'compact', scope: 'client', kind: 'client', description: '压缩当前会话上下文（大会话续聊更快）' },
   { name: 'clear', scope: 'client', kind: 'client', description: '开始新对话（保留项目）' },
   { name: 'help', scope: 'client', kind: 'client', description: '查看可用命令' },
 ];
@@ -98,6 +102,8 @@ function resetStream() {
   if (streamState?.renderTimer) clearTimeout(streamState.renderTimer);
   streamState = null;
   lastStreamed = null;
+  if (liveThinking?.timer) clearTimeout(liveThinking.timer);
+  liveThinking = null;
 }
 
 // ---------------------------------------------------------------- 工具函数
@@ -329,6 +335,47 @@ function addThinking(text, truncated = false) {
     ? `${text}\n\n…（思考内容过长，已截断）`
     : text;
   appendProcessNode(turn, div);
+}
+
+/** 思考增量开始：在过程组里建一个可增量更新的思考卡片 */
+function beginLiveThinking() {
+  readGroup = null;
+  removeEmpty();
+  const turn = ensureTurn();
+  recordActivity(turn, 'thinking');
+
+  const div = document.createElement('div');
+  div.className = 'tp-thinking';
+  div.innerHTML = '<div class="tp-thinking-label">思考</div><pre></pre>';
+  appendProcessNode(turn, div);
+  liveThinking = { pre: div.querySelector('pre'), text: '', timer: null };
+}
+
+function updateLiveThinking(text) {
+  if (!liveThinking) beginLiveThinking();
+  const lt = liveThinking;
+  if (!lt) return;
+  lt.text += text;
+  if (lt.timer) return;
+  // 与正文一致节流：思考也可能很长，不必每个增量都重排
+  lt.timer = setTimeout(() => {
+    lt.timer = null;
+    lt.pre.textContent = lt.text;
+    stickProcessBody(lt.pre);
+    if (renderAutoScroll) scrollBottom();
+  }, 80);
+}
+
+/** 完整 thinking 块到达：复用流式节点收尾，避免再插入一张重复卡片 */
+function finishLiveThinking(fullText) {
+  const lt = liveThinking;
+  liveThinking = null;
+  if (!lt) return false;
+  if (lt.timer) { clearTimeout(lt.timer); lt.timer = null; }
+  lt.pre.textContent = fullText || lt.text;
+  stickProcessBody(lt.pre);
+  if (renderAutoScroll) scrollBottom();
+  return true;
 }
 
 function summarizeTool(name, input) {
@@ -1566,6 +1613,18 @@ function handleStream(ev) {
     return;
   }
 
+  if (ev.phase === 'thinking-start') {
+    beginLiveThinking();
+    return;
+  }
+
+  if (ev.phase === 'thinking') {
+    // 推理阶段先出内容，用户不必干等正文
+    hideWorking();
+    updateLiveThinking(ev.text || '');
+    return;
+  }
+
   if (ev.phase === 'delta') {
     hideWorking();
     // 测试钩子：在流式过程中刷新，验证主进程快照恢复
@@ -2126,9 +2185,68 @@ function clearConversation() {
   prewarm();
 }
 
+function formatTokens(n) {
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  return n >= 10000 ? `${(n / 1000).toFixed(1)}k` : String(Math.round(n));
+}
+
+/** 通过 CLI 的 /compact 压缩当前会话（大会话续聊首字更快、费用更低） */
+async function compactSession() {
+  if (state.running) {
+    showToast('正在处理中，完成后再压缩。', true);
+    return;
+  }
+  if (!state.sessionId) {
+    addSystem('当前还没有可压缩的会话。');
+    return;
+  }
+  if (!state.cwd) {
+    addSystem('尚未选择项目文件夹。');
+    return;
+  }
+
+  resetStream();
+  setRunning(true);
+  addSystem('正在压缩上下文…大上下文可能需要一会儿，期间请勿关闭窗口。');
+  showWorking('正在压缩上下文…');
+
+  let res;
+  try {
+    res = await window.api.start({
+      cwd: state.cwd,
+      resumeId: state.resumeId,
+      permissionMode: state.permissionMode,
+    });
+  } catch (err) {
+    res = { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+  if (!res || !res.ok) {
+    setRunning(false);
+    hideWorking();
+    addSystem(`启动 Claude 失败${res && res.error ? `：${res.error}` : ''}，无法压缩上下文。`, true);
+    return;
+  }
+
+  let sent = false;
+  try {
+    sent = await window.api.send({ text: '/compact' });
+  } catch {
+    sent = false;
+  }
+  if (!sent) {
+    setRunning(false);
+    hideWorking();
+    addSystem('压缩请求发送失败，请重试。', true);
+  }
+}
+
 function runClientCommand(name) {
   if (name === 'model') {
     renderModelMenu();
+    return;
+  }
+  if (name === 'compact') {
+    compactSession();
     return;
   }
   if (name === 'clear') {
@@ -2137,7 +2255,7 @@ function runClientCommand(name) {
   }
   if (name === 'help') {
     addSystem(
-      '可用命令：/model 切换模型 · /clear 新对话 · /help 帮助；' +
+      '可用命令：/model 切换模型 · /compact 压缩上下文 · /clear 新对话 · /help 帮助；' +
       '内置模板：/summary /explain /review /test；自定义命令来自 .claude/commands。'
     );
   }
@@ -2542,6 +2660,13 @@ async function openSession(s) {
   addLoadEarlierButton(h);
   scrollBottom();
 
+  if (h.contextTokens > 120000) {
+    addSystem(
+      `此会话上下文约 ${formatTokens(h.contextTokens)} tokens，继续对话首字会更慢。` +
+      '输入 /compact 可压缩上下文后再继续。'
+    );
+  }
+
   prewarm();
 }
 
@@ -2926,6 +3051,13 @@ function handleEvent(ev) {
       }
       break;
 
+    case 'compact':
+      addSystem(
+        `上下文已压缩：${formatTokens(ev.preTokens)} → ${formatTokens(ev.postTokens)} tokens` +
+        (Number.isFinite(ev.durationMs) ? ` · ${(ev.durationMs / 1000).toFixed(1)}s` : '')
+      );
+      break;
+
     case 'control':
       if (ev.model) {
         state.model = ev.model;
@@ -2965,7 +3097,9 @@ function handleEvent(ev) {
       if (ev.kind === 'assistant') {
         // 已经逐字渲染过的同一条消息，跳过完整文本，避免重复
         if (!isStreamedDuplicate(ev.messageId, ev.text)) addMessage('assistant', ev.text);
-      } else if (ev.kind === 'thinking') addThinking(ev.text);
+      } else if (ev.kind === 'thinking') {
+        if (!finishLiveThinking(ev.text)) addThinking(ev.text);
+      }
       else if (ev.kind === 'tool_use') {
         addToolUse(ev);
         if (state.running) showWorking(`正在执行 ${ev.name}…`);
