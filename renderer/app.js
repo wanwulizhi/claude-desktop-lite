@@ -2180,6 +2180,7 @@ function clearConversation() {
   renderAttachments();
   setActive(null);
   setSessionTitle('新会话');
+  forgetLastSession();
   hideWorking();
   addSystem('已开始新对话（项目保持不变）。');
   prewarm();
@@ -2462,7 +2463,7 @@ async function loadSessions() {
     sessions = await window.api.listSessions();
   } catch (err) {
     console.error('[sessions] list failed', err);
-    return;
+    return [];
   }
   const groups = new Map();
   for (const s of sessions) {
@@ -2502,6 +2503,40 @@ async function loadSessions() {
   if (!sessions.length) {
     container.innerHTML = '<div class="side-empty">还没有历史会话</div>';
   }
+  return sessions;
+}
+
+// ---------------------------------------------------------------- 上次会话
+
+/**
+ * 记住最近一次真正使用的会话。应用整体重启后主进程没有运行快照，
+ * 靠这条记录把用户带回刚才的对话（仅渲染进程刷新时走快照恢复）。
+ */
+const LAST_SESSION_KEY = 'cds.lastSession';
+
+function rememberLastSession() {
+  if (!state.sessionId) return;
+  try {
+    localStorage.setItem(LAST_SESSION_KEY, JSON.stringify({
+      id: state.sessionId,
+      cwd: state.cwd || '',
+      title: state.sessionTitle || '',
+      mtime: Date.now(),
+    }));
+  } catch { /* localStorage 不可用时忽略 */ }
+}
+
+function forgetLastSession() {
+  try { localStorage.removeItem(LAST_SESSION_KEY); } catch { /* ignore */ }
+}
+
+function readLastSession() {
+  try {
+    const raw = localStorage.getItem(LAST_SESSION_KEY);
+    if (!raw) return null;
+    const s = JSON.parse(raw);
+    return s && typeof s.id === 'string' && s.id ? s : null;
+  } catch { return null; }
 }
 
 function setActive(id) {
@@ -2584,6 +2619,9 @@ async function deleteSession(s) {
 
   // 删的是当前会话时，右侧内容和可能还在运行的进程一起清掉
   if (state.sessionId === s.id) clearConversation();
+  // 记住的上次会话也可能已经被删掉
+  const remembered = readLastSession();
+  if (remembered && remembered.id === s.id) forgetLastSession();
 
   await loadSessions();
   if (res.trashed === false) {
@@ -2637,6 +2675,7 @@ async function openSession(s) {
   slashCwd = null;
   updateCwd();
   setActive(s.id);
+  rememberLastSession();
 
   let h;
   try {
@@ -2779,6 +2818,7 @@ async function newChat() {
   showEmpty();
   updateCwd();
   setActive(null);
+  forgetLastSession();
 
   const folder = await window.api.pickFolder();
   if (folder) state.cwd = folder;
@@ -3049,6 +3089,7 @@ function handleEvent(ev) {
       if (state.sessionTitle === '新会话') {
         setSessionTitle(baseName(ev.cwd || state.cwd) || 'Claude 会话');
       }
+      rememberLastSession();
       break;
 
     case 'compact':
@@ -3086,6 +3127,12 @@ function handleEvent(ev) {
         hidePermission();
         questionQueue = [];
         hideQuestion();
+      }
+      break;
+
+    case 'stall':
+      if (state.running) {
+        showWorking(`模型已 ${ev.seconds} 秒没有输出，可继续等待或点击停止`);
       }
       break;
 
@@ -3866,7 +3913,6 @@ async function boot() {
   updateScrollButton();
   initTheme();
   initModels();
-  loadSessions();
 
   let restored = false;
   try {
@@ -3877,7 +3923,15 @@ async function boot() {
   }
   if (!restored) {
     flushLiveEvents(0);
-    inputEl.focus();
+    const sessions = await loadSessions();
+    // 应用整体重启后主进程没有运行快照：自动回到上次打开的会话
+    const last = E2E ? null : readLastSession();
+    const target = last ? sessions.find((s) => s.id === last.id) : null;
+    if (target) {
+      await openSession(target);
+    } else {
+      inputEl.focus();
+    }
   }
 }
 

@@ -23,6 +23,10 @@ const PERMISSION_MODES = new Set(['default', 'acceptEdits', 'plan', 'bypassPermi
 const HISTORY_PAGE_SIZE = 300;
 const HISTORY_CACHE_MAX = 4;
 const INIT_TIMEOUT_MS = 20000;
+/** 等待模型输出时，连续这么久没任何动静就先提示一次（可用环境变量缩短以便调试） */
+const TURN_STALL_WARN_MS = Number(process.env.CDS_STALL_WARN_MS) || 60000;
+/** 连续这么久没任何输出则视为卡死，中止本轮 */
+const TURN_STALL_ABORT_MS = Number(process.env.CDS_STALL_ABORT_MS) || 180000;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const TOOL_RESULT_LIMIT = 50000;
 /** 渲染进程刷新时用于恢复当前回合的事件上限（增量文本会合并，不会一 token 一条） */
@@ -959,6 +963,7 @@ function stopRuntime() {
     clearTimeout(runtime.initTimer);
     runtime.initTimer = null;
   }
+  disarmStall(runtime);
   try {
     if (process.platform === 'win32') {
       spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
@@ -993,6 +998,45 @@ function armInitTimeout(rt) {
     send('error', { message: `Claude CLI 初始化超时（${INIT_TIMEOUT_MS / 1000} 秒），请检查登录状态或网络。` });
     stopRuntime();
   }, INIT_TIMEOUT_MS);
+}
+
+/**
+ * 模型静默看门狗：awaitingModel 期间，每收到一段输出就把计时器往后推；
+ * 工具执行、等待用户授权时不算静默，直接清除。
+ * 避免 API 请求挂起时界面永远停在「运行中」。
+ */
+function disarmStall(rt) {
+  if (!rt) return;
+  if (rt.stallTimer) {
+    clearTimeout(rt.stallTimer);
+    rt.stallTimer = null;
+  }
+  rt.stallWarned = false;
+}
+
+function armStall(rt) {
+  if (!rt || !rt.turnActive || runtime !== rt || !rt.awaitingModel) return;
+  if (rt.stallTimer) clearTimeout(rt.stallTimer);
+  rt.stallWarned = false;
+  rt.stallTimer = setTimeout(() => stallTick(rt), TURN_STALL_WARN_MS);
+}
+
+function stallTick(rt) {
+  if (runtime !== rt || !rt.turnActive || !rt.awaitingModel) return;
+  rt.stallTimer = null;
+  if (!rt.stallWarned) {
+    // 先提示，不打断：慢模型可能只是首字慢
+    rt.stallWarned = true;
+    send('stall', { seconds: TURN_STALL_WARN_MS / 1000 });
+    rt.stallTimer = setTimeout(() => stallTick(rt), TURN_STALL_ABORT_MS - TURN_STALL_WARN_MS);
+    return;
+  }
+  rt.stallWarned = false;
+  send('error', {
+    message: `模型已连续 ${TURN_STALL_ABORT_MS / 1000} 秒没有任何输出，已中止本轮。` +
+      '已生成的内容都在会话记录里，可以重新发送消息继续。',
+  });
+  stopRuntime();
 }
 
 function startRuntime({ cwd, resumeId, permissionMode }) {
@@ -1074,6 +1118,9 @@ function startRuntime({ cwd, resumeId, permissionMode }) {
     permissionMode: wanted,
     launchedBypass: wanted === 'bypassPermissions',
     initTimer: null,
+    stallTimer: null,
+    stallWarned: false,
+    awaitingModel: false,
     status: 'starting',
     model: null,
     // 刷新恢复：保留最近一轮的事件（完成后也保留到下一轮），以及这一轮的 Git 快照
@@ -1094,6 +1141,7 @@ function startRuntime({ cwd, resumeId, permissionMode }) {
     // 只处理当前进程；已被替换的旧进程错误不打扰新会话
     if (runtime?.child !== child) return;
     if (runtime.initTimer) { clearTimeout(runtime.initTimer); runtime.initTimer = null; }
+    disarmStall(runtime);
     send('error', { message: `claude 进程错误: ${err.message}（确认 claude 在 PATH 中）` });
     send('status', { state: 'idle' });
     runtime = null;
@@ -1103,6 +1151,7 @@ function startRuntime({ cwd, resumeId, permissionMode }) {
     // 切会话/停止后旧进程退出时不能再改新会话状态
     if (runtime?.child !== child) return;
     if (runtime.initTimer) { clearTimeout(runtime.initTimer); runtime.initTimer = null; }
+    disarmStall(runtime);
     send('status', { state: 'idle', code });
     runtime = null;
   });
@@ -1170,6 +1219,16 @@ function handleEvent(ev, child) {
 
     case 'assistant': {
       const blocks = ev.message?.content || [];
+      if (runtime) {
+        // 接下来要执行工具时没有模型输出可等；否则继续盯住这段静默
+        const wantsTool = blocks.some((b) => b && b.type === 'tool_use');
+        if (wantsTool) {
+          runtime.awaitingModel = false;
+          disarmStall(runtime);
+        } else {
+          armStall(runtime);
+        }
+      }
       for (const b of blocks) {
         if (b.type === 'text' && b.text) {
           send('block', { kind: 'assistant', text: b.text, messageId: ev.message?.id });
@@ -1185,8 +1244,10 @@ function handleEvent(ev, child) {
     case 'user': {
       const blocks = ev.message?.content;
       if (!Array.isArray(blocks)) break;
+      let hasToolResult = false;
       for (const b of blocks) {
         if (b.type === 'tool_result') {
+          hasToolResult = true;
           const full = textFromContent(b.content);
           send('block', {
             kind: 'tool_result',
@@ -1198,10 +1259,17 @@ function handleEvent(ev, child) {
           });
         }
       }
+      // 工具已执行完，CLI 接下来会再请求模型；从这里开始重新计时
+      if (hasToolResult) {
+        if (runtime) runtime.awaitingModel = true;
+        armStall(runtime);
+      }
       break;
     }
 
     case 'result': {
+      if (runtime) runtime.awaitingModel = false;
+      disarmStall(runtime);
       perf('result', `+${Date.now() - (runtime?.sendAt || Date.now())}ms`);
       send('result', {
         subtype: ev.subtype,
@@ -1226,6 +1294,8 @@ function handleEvent(ev, child) {
     }
 
     case 'stream_event': {
+      // 每段流式输出都把静默计时器往后推
+      armStall(runtime);
       const e = ev.event || {};
       if (e.type === 'message_start') {
         if (runtime) runtime.streamMessageId = e.message?.id || null;
@@ -1274,6 +1344,10 @@ function handleEvent(ev, child) {
 function handleControlRequest(ev, child) {
   const req = ev.request || {};
   if (req.subtype !== 'can_use_tool') return;
+
+  // 在等用户授权/回答，不属于模型无响应
+  if (runtime) runtime.awaitingModel = false;
+  disarmStall(runtime);
 
   // AskUserQuestion 不是权限审批，而是模型向用户提问：
   // 必须把用户选择的答案写回 updatedInput.answers，否则工具会返回“用户未回答”。
@@ -1352,6 +1426,8 @@ function sendQuestionAnswer({ requestId, toolUseId, input, answers, annotations 
   };
   if (!writeStdin(response)) return false;
   dropBufferedEvent('question', requestId);
+  if (runtime) runtime.awaitingModel = true;
+  armStall(runtime);
   send('status', { state: 'running' });
   return true;
 }
@@ -1392,6 +1468,8 @@ function sendPermissionResponse({ requestId, approved, always, toolUseId, sugges
 
   if (writeStdin(response)) {
     dropBufferedEvent('permission', requestId);
+    if (runtime) runtime.awaitingModel = true;
+    armStall(runtime);
     send('status', { state: 'running' });
   }
 }
@@ -1532,7 +1610,9 @@ async function sendUserMessage(input) {
 
   rt.sendAt = Date.now();
   rt.firstDeltaAt = 0;
+  rt.awaitingModel = true;
   armInitTimeout(rt);
+  armStall(rt);
   perf('stdin-write', `chars=${text.length}`);
   send('status', { state: 'running' });
   return true;
