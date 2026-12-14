@@ -254,10 +254,16 @@ kbd {
   text-transform: uppercase;
 }
 
-.side-head { padding: 2px 2px 0; }
+.side-head {
+  display: flex;
+  gap: 6px;
+  padding: 2px 2px 0;
+}
 
 .new-chat {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
+  width: auto;
   height: 36px;
   display: flex;
   align-items: center;
@@ -283,6 +289,31 @@ kbd {
 }
 
 .new-chat:active { transform: none; box-shadow: var(--shadow-sm); }
+
+.pick-folder {
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-raise);
+  box-shadow: var(--shadow-sm);
+  color: var(--muted);
+  transition: border-color .15s ease, box-shadow .15s ease, color .15s ease;
+}
+
+.pick-folder .icon { width: 15px; height: 15px; }
+
+.pick-folder:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-md);
+  color: var(--text);
+}
+
+.pick-folder:active { box-shadow: var(--shadow-sm); }
 
 .side-label {
   padding: 18px 10px 6px;

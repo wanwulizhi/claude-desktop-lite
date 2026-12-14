@@ -252,8 +252,8 @@ function renderHistoryItem(it) {
   else if (it.kind === 'thinking') addThinking(it.text, it.truncated);
 }
 
-/** 把历史块按用户消息切成“轮”，每轮一个过程组；fragment 模式下不滚动 */
-function renderHistoryItems(items, target, { autoScroll = false, openLast = true } = {}) {
+/** 把历史块按用户消息切成“轮”，每轮一个过程组；已完成的过程组统一折叠 */
+function renderHistoryItems(items, target, { autoScroll = false, openLast = false } = {}) {
   const prevTarget = renderTarget;
   const prevAuto = renderAutoScroll;
   renderTarget = target;
@@ -621,7 +621,7 @@ function appendAssistantNode(turn, div) {
   if (renderAutoScroll) scrollBottom();
 }
 
-function finalizeTurn(turn, { failed = false, keepOpen = true } = {}) {
+function finalizeTurn(turn, { failed = false, keepOpen = false } = {}) {
   if (!turn || turn.closed) return;
   turn.closed = true;
   turn.endedAt = performance.now();
@@ -2786,7 +2786,8 @@ async function loadEarlier() {
   }
 }
 
-async function newChat() {
+/** 清空当前对话的界面与运行状态；保留 state.cwd，用于在同一工作区开新会话 */
+function resetConversationView() {
   window.api.stop();
   setRunning(false);
   hideWorking();
@@ -2796,11 +2797,9 @@ async function newChat() {
   questionQueue = [];
   sendQueue = [];
   renderQueue();
-  const prevCwd = state.cwd; // 取消选择文件夹时继续沿用当前项目
   state = {
     ...state,
     sessionId: null,
-    cwd: prevCwd,
     resumeId: null,
     running: false,
     model: null,
@@ -2816,16 +2815,34 @@ async function newChat() {
   hideSlash();
   slashCwd = null;
   showEmpty();
-  updateCwd();
   setActive(null);
   forgetLastSession();
+}
 
-  const folder = await window.api.pickFolder();
-  if (folder) state.cwd = folder;
+async function newChat() {
+  // 已有工作区时直接在其中开始新会话，不再强制弹出文件夹选择
+  resetConversationView();
+  if (!state.cwd) {
+    const folder = await window.api.pickFolder();
+    if (folder) state.cwd = folder;
+    else addSystem('尚未选择项目文件夹，发送消息时仍可选择。');
+  }
   applyProjectDefaults(state.cwd, { includeModel: true });
   updateCwd();
   inputEl.focus();
-  if (state.cwd) prewarm(); // 取消选择时沿用原项目，仍可预热
+  if (state.cwd) prewarm();
+}
+
+/** 切换工作区：选好目录后在其中开新会话；取消则保持当前会话不动 */
+async function switchWorkspace() {
+  const folder = await window.api.pickFolder();
+  if (!folder || folder === state.cwd) return;
+  state.cwd = folder;
+  resetConversationView();
+  applyProjectDefaults(state.cwd, { includeModel: true });
+  updateCwd();
+  inputEl.focus();
+  prewarm();
 }
 
 // ---------------------------------------------------------------- 权限
@@ -3185,6 +3202,7 @@ function handleEvent(ev) {
     case 'result':
       perfLog('ui-result');
       hideWorking();
+      // 本轮结束：思考与工具过程折叠成一行摘要，只留最终回答
       finalizeTurn(currentTurn, { failed: !!ev.isError });
       addMeta(ev);
       if (ev.isError) {
@@ -3686,6 +3704,7 @@ $('stop').addEventListener('click', () => {
   hideWorking();
 });
 $('new-chat').addEventListener('click', newChat);
+$('pick-folder').addEventListener('click', switchWorkspace);
 
 $('model-label').addEventListener('click', (e) => {
   e.stopPropagation();
